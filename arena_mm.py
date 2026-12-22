@@ -961,7 +961,13 @@ def cmd_loop(cfg: dict, args) -> int:
             break
         # schedule next cycle at fixed cadence relative to cycle start
         wait = interval - (time.time() - t0)
-        if wait > 0 and time.time() + wait < deadline:
+        if wait < 0:
+            wait = 0.0
+        # if the next cycle would start at/after the deadline, stop instead of spinning in the tail
+        # (falls through to --cancel-at-end and the final summary)
+        if time.time() + wait >= deadline:
+            break
+        if wait > 0:
             time.sleep(wait)
     if args.cancel_at_end and not dry_run:
         try:
