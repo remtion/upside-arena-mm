@@ -1,0 +1,6 @@
+.secrets/
+state/
+__pycache__/
+*.pyc
+*.tmp
+*.tail
