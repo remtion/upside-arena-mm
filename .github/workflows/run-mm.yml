@@ -1,1 +1,165 @@
-# placeholder
+name: upside-arena-mm
+
+# Upside Arena (arena-s1) conservative market-making runner for account 2473 (TallyLark)
+# market SAMSUNG-USDC. Routine: every 2 hours a fresh ephemeral runner
+#   1) writes the two GitHub secrets into 0600 files (never echoed, deleted at job end),
+#   2) imports the authorized agent into a throw-away launcher vault (no exchange writes),
+#   3) runs a quoting loop through the official launcher (preview -> executeCommand),
+#   4) cancels resting quotes at the end (--cancel-at-end).
+# Before the two secrets exist the job does nothing. Scheduled runs additionally require
+# the repository variable MM_ARMED=true (Settings -> Secrets and variables -> Actions -> Variables).
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "true = compute quotes only (no orders); false = live quoting"
+        type: choice
+        options:
+          - "false"
+          - "true"
+        default: "false"
+      minutes:
+        description: "Loop duration in minutes (1-110)"
+        default: "105"
+      interval:
+        description: "Seconds between quoting cycles (30-600)"
+        default: "70"
+      disarm:
+        description: "Clear a stored stop flag (manual_stop / consecutive_errors) before starting"
+        type: boolean
+        default: false
+  schedule:
+    # 12 runs/day (~21 h/day coverage, 105 min each): 5 minutes past every even UTC hour.
+    - cron: "5 */2 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upside-arena-mm
+  cancel-in-progress: false
+
+jobs:
+  mm:
+    if: github.event_name == 'workflow_dispatch' || vars.MM_ARMED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      MM_MINUTES: ${{ github.event.inputs.minutes || '105' }}
+      MM_INTERVAL: ${{ github.event.inputs.interval || '70' }}
+      MM_DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Guard - secrets present?
+        id: guard
+        env:
+          K: ${{ secrets.ARENA_AGENT_KEY }}
+          P: ${{ secrets.ARENA_VAULT_PASSPHRASE }}
+        run: |
+          if [ -n "${K:-}" ] && [ -n "${P:-}" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Upside Arena MM::ARENA_AGENT_KEY / ARENA_VAULT_PASSPHRASE secrets are not both set - skipping this run (no orders)."
+          fi
+
+      - name: Ensure state directory
+        if: steps.guard.outputs.ok == 'true'
+        run: mkdir -p state
+
+      - uses: actions/setup-python@v5
+        if: steps.guard.outputs.ok == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Install launcher dependencies
+        if: steps.guard.outputs.ok == 'true'
+        run: python3 -m pip install --quiet --disable-pip-version-check -r scripts/arena/requirements.txt
+
+      - name: Restore runner state (order counters, stop flag, ledger)
+        if: steps.guard.outputs.ok == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: mm-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            mm-state-
+
+      - name: Write credential files (0600) from secrets
+        if: steps.guard.outputs.ok == 'true'
+        env:
+          ARENA_AGENT_KEY_SECRET: ${{ secrets.ARENA_AGENT_KEY }}
+          ARENA_VAULT_PASSPHRASE_SECRET: ${{ secrets.ARENA_VAULT_PASSPHRASE }}
+        run: python3 scripts/prepare_secrets.py .secrets
+
+      - name: Import agent into fresh vault (no exchange writes)
+        if: steps.guard.outputs.ok == 'true'
+        run: |
+          python3 scripts/arena/arena.py import-agent --name tallyarena \
+            --env-file .secrets/arena_agent.env --passphrase-file .secrets/arena_agent.pass
+
+      - name: Optional disarm (clear stored stop flag)
+        if: steps.guard.outputs.ok == 'true' && github.event.inputs.disarm == 'true'
+        run: python3 arena_mm.py disarm
+
+      - name: Validate inputs
+        if: steps.guard.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          case "$MM_MINUTES" in ''|*[!0-9]*) echo "::error::minutes must be an integer"; exit 1 ;; esac
+          case "$MM_INTERVAL" in ''|*[!0-9]*) echo "::error::interval must be an integer"; exit 1 ;; esac
+          [ "$MM_MINUTES" -ge 1 ] && [ "$MM_MINUTES" -le 110 ] || { echo "::error::minutes out of range 1-110"; exit 1; }
+          [ "$MM_INTERVAL" -ge 30 ] && [ "$MM_INTERVAL" -le 600 ] || { echo "::error::interval out of range 30-600"; exit 1; }
+
+      - name: Pre-flight status (read-only)
+        if: steps.guard.outputs.ok == 'true'
+        run: python3 arena_mm.py status
+
+      - name: Run market-making loop
+        if: steps.guard.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          if [ "$MM_DRY_RUN" = "true" ]; then
+            echo "DRY-RUN: no orders will be sent"
+            python3 arena_mm.py loop --minutes "$MM_MINUTES" --interval "$MM_INTERVAL"
+          else
+            echo "LIVE: quoting via official launcher"
+            python3 arena_mm.py loop --minutes "$MM_MINUTES" --interval "$MM_INTERVAL" --execute --cancel-at-end
+          fi
+
+      - name: Run summary
+        if: always() && steps.guard.outputs.ok == 'true'
+        run: |
+          python3 - <<'PY'
+          import json, os
+          p = "state/state.json"
+          if os.path.exists(p):
+              s = json.load(open(p, encoding="utf-8"))
+              keys = ("date_kst", "orders_sent_today", "orders_sent_total",
+                      "daily_baseline_equity", "stop", "consecutive_errors", "last_cycle")
+              print(json.dumps({k: s.get(k) for k in keys}, ensure_ascii=False))
+          else:
+              print("no state.json recorded")
+          PY
+
+      - name: Cleanup runtime credentials and temporary vault
+        if: always()
+        run: |
+          rm -rf .secrets "$HOME/.local/share/upside-arena" || true
+
+      - name: Prune ledger before caching
+        if: always() && steps.guard.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          if [ -f state/ledger.jsonl ]; then
+            tail -n 2500 state/ledger.jsonl > state/ledger.tail && mv state/ledger.tail state/ledger.jsonl
+          fi
+
+      - name: Save runner state
+        if: always() && steps.guard.outputs.ok == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: mm-state-${{ github.run_id }}-${{ github.run_attempt }}
